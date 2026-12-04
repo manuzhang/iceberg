@@ -65,6 +65,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.avro.AvroSchemaUtil;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.data.parquet.InternalReader;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
@@ -88,8 +89,11 @@ import org.apache.iceberg.variants.Variants;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
@@ -99,14 +103,79 @@ import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class TestParquet {
 
   @TempDir private Path temp;
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void optionalStructWithoutIdIsNull(boolean nested) throws IOException {
+    Schema expected = schemaWithIdlessStruct(nested, false);
+    Record row = readRecord(writeFileWithIdlessStruct(nested), expected);
+
+    assertThat(row.getField("id")).isEqualTo(7);
+    Record parent = nested ? (Record) row.getField("outer") : row;
+    assertThat(parent.getField("data")).isNull();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void requiredStructWithoutIdIsMissing(boolean nested) throws IOException {
+    Schema expected = schemaWithIdlessStruct(nested, true);
+    File file = writeFileWithIdlessStruct(nested);
+
+    assertThatThrownBy(() -> readRecord(file, expected))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Missing required field: data");
+  }
+
+  private static Schema schemaWithIdlessStruct(boolean nested, boolean required) {
+    Types.StructType data = Types.StructType.of(optional(2, "value", Types.IntegerType.get()));
+    Types.NestedField field = required ? required(1, "data", data) : optional(1, "data", data);
+    return new Schema(
+        required(3, "id", Types.IntegerType.get()),
+        nested ? optional(4, "outer", Types.StructType.of(field)) : field);
+  }
+
+  private File writeFileWithIdlessStruct(boolean nested) throws IOException {
+    String data = "optional group data { optional int32 value = 2; }";
+    MessageType fileSchema =
+        MessageTypeParser.parseMessageType(
+            "message test { required int32 id = 3; "
+                + (nested ? "optional group outer = 4 { " + data + " }" : data)
+                + " }");
+    File file = temp.resolve("data.parquet").toFile();
+    try (ParquetWriter<Group> writer =
+        ExampleParquetWriter.builder(new LocalOutputFile(file.toPath()))
+            .withType(fileSchema)
+            .build()) {
+      Group row = new SimpleGroupFactory(fileSchema).newGroup().append("id", 7);
+      Group parent = nested ? row.addGroup("outer") : row;
+      parent.addGroup("data").append("value", 42);
+      writer.write(row);
+    }
+
+    return file;
+  }
+
+  private static Record readRecord(File file, Schema expected) throws IOException {
+    try (CloseableIterable<Record> reader =
+        Parquet.read(localInput(file))
+            .project(expected)
+            .withNameMapping(MappingUtil.create(expected))
+            .createReaderFunc(fileSchema -> GenericParquetReaders.buildReader(expected, fileSchema))
+            .build()) {
+      return getOnlyElement(reader).copy();
+    }
+  }
 
   @Test
   public void testRowGroupSizeConfigurable() throws IOException {
