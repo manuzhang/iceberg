@@ -775,6 +775,51 @@ public class TestStoragePartitionedJoins extends TestBaseWithCatalog {
         otherTableName);
   }
 
+  @Test
+  public void testOrderedStoragePartitionedJoin() {
+    String otherTable = tableName(OTHER_TABLE_NAME);
+    String createTable =
+        "CREATE TABLE %s (id INT) USING iceberg PARTITIONED BY (id) TBLPROPERTIES (%s)";
+    sql(createTable, tableName, tablePropsAsString(TABLE_PROPERTIES));
+    sql(createTable, otherTable, tablePropsAsString(TABLE_PROPERTIES));
+    configurePlanningMode(tableName, planningMode);
+    configurePlanningMode(otherTable, planningMode);
+    sql("INSERT INTO %s VALUES (1), (2), (3)", tableName);
+    sql("INSERT INTO %s VALUES (1), (2), (3)", otherTable);
+
+    String query =
+        "SELECT /*+ MERGE(l, r) */ l.id, r.id FROM %s l JOIN %s r ON l.id = r.id ORDER BY l.id DESC";
+
+    withSQLConf(
+        ENABLED_SPJ_SQL_CONF,
+        () ->
+            withSQLConf(
+                Map.of(SQLConf.V2_BUCKETING_SORTING_ENABLED().key(), "true"),
+                () -> {
+                  assertEquals(
+                      "Ordered SPJ must return rows in descending key order",
+                      List.of(row(3, 3), row(2, 2), row(1, 1)),
+                      sql(query, tableName, otherTable));
+                  assertThat(executeAndKeepPlan(query, tableName, otherTable).toString())
+                      .doesNotContain("Exchange");
+
+                  // A second file for the same key must retain both rows after reordering.
+                  sql("INSERT INTO %s VALUES (1)", tableName);
+                  withSQLConf(
+                      Map.of(
+                          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED().key(),
+                          "true"),
+                      () -> {
+                        assertEquals(
+                            "Ordered partially clustered SPJ must preserve duplicate rows",
+                            List.of(row(3, 3), row(2, 2), row(1, 1), row(1, 1)),
+                            sql(query, tableName, otherTable));
+                        assertThat(executeAndKeepPlan(query, tableName, otherTable).toString())
+                            .doesNotContain("Exchange");
+                      });
+                }));
+  }
+
   private void checkJoin(String sourceColumnName, String sourceColumnType, String transform)
       throws NoSuchTableException {
 
